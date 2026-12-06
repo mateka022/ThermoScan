@@ -33,8 +33,8 @@ jobs:
                 path: Info.plist
                 properties:
                   CFBundleDisplayName: ThermoScan
-                  CFBundleShortVersionString: '0.1'
-                  CFBundleVersion: '1'
+                  CFBundleShortVersionString: '0.2'
+                  CFBundleVersion: '2'
                   NSLocalNetworkUsageDescription: A saját TP2 Plus hőkamera élő képének fogadása.
                   UILaunchScreen: {}
                   UIApplicationSceneManifest:
@@ -95,6 +95,9 @@ jobs:
           @property(nonatomic,strong) UILabel *status;
           @property(nonatomic,strong) UIButton *scan;
           @property(nonatomic,strong) NSTimer *timer;
+          @property(nonatomic,strong) NSTimer *connectionTimer;
+          @property(nonatomic,strong) NSString *connectionMode;
+          @property(nonatomic,strong) NSDate *connectionStarted;
           @property(nonatomic,strong) UIImage *last;
           @property(nonatomic,strong) UIImage *mosaic;
           @property(nonatomic) CGPoint lastPoint;
@@ -111,7 +114,7 @@ jobs:
           }
           - (void)viewDidLoad {
               [super viewDidLoad];self.view.backgroundColor=[UIColor colorWithWhite:.075 alpha:1];
-              UILabel *title=[UILabel new];title.text=@"ThermoScan  •  0.1";title.font=[UIFont boldSystemFontOfSize:27];title.textColor=UIColor.whiteColor;
+              UILabel *title=[UILabel new];title.text=@"ThermoScan  •  0.2";title.font=[UIFont boldSystemFontOfSize:27];title.textColor=UIColor.whiteColor;
               self.status=[UILabel new];self.status.text=@"TP2 Plus • Csatlakozz a kamera Wi-Fi-jéhez";self.status.textColor=UIColor.lightGrayColor;self.status.numberOfLines=0;self.status.font=[UIFont systemFontOfSize:14];
               self.video=[UIView new];self.video.backgroundColor=UIColor.blackColor;self.video.clipsToBounds=YES;self.video.layer.cornerRadius=10;
               UIView *stage=[UIView new];[stage addSubview:self.video];self.video.translatesAutoresizingMaskIntoConstraints=NO;
@@ -126,14 +129,55 @@ jobs:
               UIStackView *controls=[[UIStackView alloc]initWithArrangedSubviews:@[[self button:@"Csatlakozás" action:@selector(connect)],self.scan,[self button:@"Hőtérkép megnyitása" action:@selector(showMap)],[self button:@"Új mérés" action:@selector(resetScan)]]];controls.axis=UILayoutConstraintAxisVertical;controls.spacing=9;controls.distribution=UIStackViewDistributionFillEqually;
               UIStackView *stack=[[UIStackView alloc]initWithArrangedSubviews:@[title,self.status,stage,warning,controls]];stack.axis=UILayoutConstraintAxisVertical;stack.spacing=12;stack.translatesAutoresizingMaskIntoConstraints=NO;[self.view addSubview:stack];
               UILayoutGuide *safe=self.view.safeAreaLayoutGuide;[NSLayoutConstraint activateConstraints:@[[stack.topAnchor constraintEqualToAnchor:safe.topAnchor constant:12],[stack.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:16],[stack.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-16],[stack.bottomAnchor constraintLessThanOrEqualToAnchor:safe.bottomAnchor constant:-12],[controls.heightAnchor constraintEqualToConstant:188]]];
-              self.player=[VLCMediaPlayer new];self.player.drawable=self.video;
+              self.status.text=@"TP2 Plus • válaszd a Csatlakozás gombot.";
           }
           - (void)connect {
-              [self.player stop];self.player.drawable=self.video;
-              VLCMedia *m=[VLCMedia mediaWithURL:[NSURL URLWithString:@"rtsp://192.168.40.1:554/stream0"]];[m addOption:@":rtsp-tcp"];[m addOption:@":network-caching=300"];self.player.media=m;[self.player play];self.status.text=@"Kapcsolódás… Ha nincs kép, ellenőrizd a kamera Wi-Fi-jét.";
+              UIAlertController *a=[UIAlertController alertControllerWithTitle:@"Kamera kapcsolódása" message:@"Először az automatikus módot próbáld. Ha nincs kép, válts másik módra." preferredStyle:UIAlertControllerStyleAlert];
+              NSArray<NSString *> *names=@[@"Automatikus (VLC alap)",@"UDP (RTP)",@"TCP (RTSP)",@"UDP + szoftveres dekódolás",@"TCP + szoftveres dekódolás"];
+              for(NSInteger i=0;i<names.count;i++) {
+                  [a addAction:[UIAlertAction actionWithTitle:names[i] style:UIAlertActionStyleDefault handler:^(UIAlertAction *action){[self startConnection:i label:names[i]];}]];
+              }
+              [a addAction:[UIAlertAction actionWithTitle:@"Mégsem" style:UIAlertActionStyleCancel handler:nil]];
+              [self presentViewController:a animated:YES completion:nil];
+          }
+          - (void)startConnection:(NSInteger)mode label:(NSString *)label {
+              [self stopScan];
+              [self.connectionTimer invalidate];self.connectionTimer=nil;
+              VLCMediaPlayer *old=self.player;
+              if(old){[old stop];old.drawable=nil;}
+              self.player=nil;
+              [self.view layoutIfNeeded];
+              self.player=[VLCMediaPlayer new];self.player.drawable=self.video;
+              VLCMedia *m=[VLCMedia mediaWithURL:[NSURL URLWithString:@"rtsp://192.168.40.1:554/stream0"]];
+              if(mode==2||mode==4)[m addOption:@":rtsp-tcp"];
+              if(mode==1||mode==3)[m addOption:@":no-rtsp-tcp"];
+              if(mode==3||mode==4)[m addOption:@":avcodec-hw=none"];
+              [m addOption:@":network-caching=1000"];
+              self.player.media=m;self.connectionMode=label;self.connectionStarted=[NSDate date];
+              self.status.text=[NSString stringWithFormat:@"%@ • Kapcsolódás…",label];
+              [self.player play];
+              self.connectionTimer=[NSTimer scheduledTimerWithTimeInterval:0.75 target:self selector:@selector(checkConnection:) userInfo:nil repeats:YES];
+          }
+          - (void)checkConnection:(NSTimer *)timer {
+              if(timer!=self.connectionTimer||self.recording||!self.player)return;
+              CGSize size=self.player.videoSize;
+              VLCMediaPlayerState state=self.player.state;
+              NSString *stateName=VLCMediaPlayerStateToString(state) ?: @"Ismeretlen";
+              NSInteger seconds=(NSInteger)(-[self.connectionStarted timeIntervalSinceNow]);
+              if(state==VLCMediaPlayerStateError){
+                  self.status.text=[NSString stringWithFormat:@"%@ • VLC hiba (%@). Próbálj másik módot.",self.connectionMode,stateName];
+                  return;
+              }
+              if([self.player isPlaying]&&size.width>0&&size.height>0){
+                  self.status.text=[NSString stringWithFormat:@"%@ • %@ • %.0f × %.0f px. Ha fekete a kép, próbáld a szoftveres módot.",self.connectionMode,stateName,size.width,size.height];
+              }else{
+                  self.status.text=[NSString stringWithFormat:@"%@ • %@ • %ld mp • %.0f × %.0f px%@",self.connectionMode,stateName,(long)seconds,size.width,size.height,seconds>=15?@" • Nincs kép? Próbálj másik módot.":@""];
+              }
           }
           - (void)toggleScan {
               if(self.recording){[self stopScan];self.status.text=@"Szkennelés leállítva. Nyisd meg az eddigi hőtérképet.";return;}
+              if(![self.player isPlaying]||self.player.videoSize.width<=0){self.status.text=@"Nincs elérhető videó. Először csatlakozz a kamerához.";return;}
+              [self.connectionTimer invalidate];self.connectionTimer=nil;
               self.recording=YES;self.generation++;self.scan.configuration=[self config:@"Szkennelés leállítása"];
               self.timer=[NSTimer scheduledTimerWithTimeInterval:1.0 target:self selector:@selector(capture) userInfo:nil repeats:YES];[self capture];
           }
@@ -210,6 +254,7 @@ jobs:
       - name: Downloadable IPA
         uses: actions/upload-artifact@v4
         with:
-          name: ThermoScan-IPA
+          name: ThermoScan-0.2-IPA
           path: ThermoScan.ipa
           retention-days: 7
+
