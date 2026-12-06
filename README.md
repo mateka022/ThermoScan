@@ -1,0 +1,2 @@
+# ThermoScan
+iPhone hőkamerás szkenner
