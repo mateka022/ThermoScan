@@ -1,0 +1,215 @@
+name: ThermoScan iOS build
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - name: Build unsigned ThermoScan
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p App
+          cat > project.yml <<'THERMOSCAN_EOF'
+          name: ThermoScan
+          options:
+            deploymentTarget:
+              iOS: '16.0'
+          targets:
+            ThermoScan:
+              type: application
+              platform: iOS
+              sources: [App]
+              settings:
+                base:
+                  PRODUCT_BUNDLE_IDENTIFIER: hu.thermoscan.prototype
+                  CLANG_ENABLE_OBJC_ARC: YES
+                  TARGETED_DEVICE_FAMILY: 1
+                  CODE_SIGNING_ALLOWED: NO
+              info:
+                path: Info.plist
+                properties:
+                  CFBundleDisplayName: ThermoScan
+                  CFBundleShortVersionString: '0.1'
+                  CFBundleVersion: '1'
+                  NSLocalNetworkUsageDescription: A saját TP2 Plus hőkamera élő képének fogadása.
+                  UILaunchScreen: {}
+                  UIApplicationSceneManifest:
+                    UIApplicationSupportsMultipleScenes: false
+                    UISceneConfigurations:
+                      UIWindowSceneSessionRoleApplication:
+                        - UISceneConfigurationName: Default
+                          UISceneDelegateClassName: TSSceneDelegate
+          THERMOSCAN_EOF
+          cat > Podfile <<'THERMOSCAN_EOF'
+          platform :ios, '16.0'
+          target 'ThermoScan' do
+            pod 'MobileVLCKit', '3.6.0'
+          end
+          THERMOSCAN_EOF
+          cat > App/main.m <<'THERMOSCAN_EOF'
+          #import <UIKit/UIKit.h>
+          #import <MobileVLCKit/MobileVLCKit.h>
+          #import <math.h>
+
+          // Experimental translation-only stitching. No temperature reconstruction.
+          #define W 96
+          #define H 64
+          static BOOL gray(UIImage *im, unsigned char *buf) {
+              if (!im.CGImage) return NO;
+              CGColorSpaceRef cs=CGColorSpaceCreateDeviceGray();
+              CGContextRef ctx=CGBitmapContextCreate(buf,W,H,8,W,cs,kCGImageAlphaNone);
+              CGColorSpaceRelease(cs);
+              if(!ctx)return NO;
+              CGContextSetInterpolationQuality(ctx,kCGInterpolationMedium);
+              CGContextDrawImage(ctx,CGRectMake(0,0,W,H),im.CGImage);
+              CGContextRelease(ctx);return YES;
+          }
+          static double score(unsigned char *a,unsigned char *b,int dx,int dy) {
+              double sa=0,sb=0,aa=0,bb=0,ab=0;int n=0;
+              for(int y=3;y<H-3;y+=2)for(int x=3;x<W-3;x+=2){
+                  int xx=x+dx,yy=y+dy;if(xx<3||xx>=W-3||yy<3||yy>=H-3)continue;
+                  if((abs(x-W/2)<4&&abs(y-H/2)<4)||(abs(xx-W/2)<4&&abs(yy-H/2)<4))continue;
+                  double u=(double)a[yy*W+xx],v=(double)b[y*W+x];
+                  sa+=u;sb+=v;aa+=u*u;bb+=v*v;ab+=u*v;n++;
+              }
+              if(n<500)return -2;
+              double va=aa-sa*sa/n,vb=bb-sb*sb/n;
+              if(va/n<16||vb/n<16)return -2;
+              return (ab-sa*sb/n)/sqrt(va*vb);
+          }
+          static UIImage *cropFrame(UIImage *im) {
+              CGImageRef cg=im.CGImage;if(!cg)return nil;
+              CGFloat w=CGImageGetWidth(cg),h=CGImageGetHeight(cg);
+              CGRect r=CGRectMake(floor(w*.22),floor(h*.18),floor(w*.63),floor(h*.78));
+              CGImageRef cut=CGImageCreateWithImageInRect(cg,r);if(!cut)return nil;
+              UIImage *out=[UIImage imageWithCGImage:cut scale:1 orientation:UIImageOrientationUp];CGImageRelease(cut);return out;
+          }
+          @interface TSController : UIViewController
+          @property(nonatomic,strong) VLCMediaPlayer *player;
+          @property(nonatomic,strong) UIView *video;
+          @property(nonatomic,strong) UIImageView *mini;
+          @property(nonatomic,strong) UILabel *status;
+          @property(nonatomic,strong) UIButton *scan;
+          @property(nonatomic,strong) NSTimer *timer;
+          @property(nonatomic,strong) UIImage *last;
+          @property(nonatomic,strong) UIImage *mosaic;
+          @property(nonatomic) CGPoint lastPoint;
+          @property(nonatomic) BOOL recording;
+          @property(nonatomic) BOOL busy;
+          @property(nonatomic) NSInteger generation;
+          @property(nonatomic) NSInteger accepted;
+          @end
+          @implementation TSController
+          - (UIButton *)button:(NSString *)title action:(SEL)action {
+              UIButton *b=[UIButton buttonWithType:UIButtonTypeSystem];
+              UIButtonConfiguration *c=[UIButtonConfiguration filledButtonConfiguration];c.title=title;c.baseBackgroundColor=[UIColor colorWithRed:.10 green:.38 blue:.42 alpha:1];c.cornerStyle=UIButtonConfigurationCornerStyleMedium;b.configuration=c;
+              [b addTarget:self action:action forControlEvents:UIControlEventTouchUpInside];return b;
+          }
+          - (void)viewDidLoad {
+              [super viewDidLoad];self.view.backgroundColor=[UIColor colorWithWhite:.075 alpha:1];
+              UILabel *title=[UILabel new];title.text=@"ThermoScan  •  0.1";title.font=[UIFont boldSystemFontOfSize:27];title.textColor=UIColor.whiteColor;
+              self.status=[UILabel new];self.status.text=@"TP2 Plus • Csatlakozz a kamera Wi-Fi-jéhez";self.status.textColor=UIColor.lightGrayColor;self.status.numberOfLines=0;self.status.font=[UIFont systemFontOfSize:14];
+              self.video=[UIView new];self.video.backgroundColor=UIColor.blackColor;self.video.clipsToBounds=YES;self.video.layer.cornerRadius=10;
+              UIView *stage=[UIView new];[stage addSubview:self.video];self.video.translatesAutoresizingMaskIntoConstraints=NO;
+              [NSLayoutConstraint activateConstraints:@[[self.video.topAnchor constraintEqualToAnchor:stage.topAnchor],[self.video.bottomAnchor constraintEqualToAnchor:stage.bottomAnchor],[self.video.leadingAnchor constraintEqualToAnchor:stage.leadingAnchor],[self.video.trailingAnchor constraintEqualToAnchor:stage.trailingAnchor]]];
+              self.mini=[UIImageView new];self.mini.backgroundColor=[UIColor colorWithWhite:.12 alpha:1];self.mini.contentMode=UIViewContentModeScaleAspectFit;self.mini.layer.borderWidth=1;self.mini.layer.borderColor=UIColor.lightGrayColor.CGColor;self.mini.layer.cornerRadius=6;self.mini.clipsToBounds=YES;self.mini.userInteractionEnabled=YES;
+              [self.mini addGestureRecognizer:[[UITapGestureRecognizer alloc]initWithTarget:self action:@selector(showMap)]];
+              UILabel *ml=[UILabel new];ml.text=@" EDDIGI HŐKÉP ";ml.textColor=UIColor.whiteColor;ml.backgroundColor=[UIColor colorWithWhite:.1 alpha:.9];ml.font=[UIFont boldSystemFontOfSize:10];
+              [stage addSubview:self.mini];[stage addSubview:ml];self.mini.translatesAutoresizingMaskIntoConstraints=NO;ml.translatesAutoresizingMaskIntoConstraints=NO;
+              [NSLayoutConstraint activateConstraints:@[[self.mini.trailingAnchor constraintEqualToAnchor:stage.trailingAnchor constant:-8],[self.mini.bottomAnchor constraintEqualToAnchor:stage.bottomAnchor constant:-8],[self.mini.widthAnchor constraintEqualToAnchor:stage.widthAnchor multiplier:.40],[self.mini.heightAnchor constraintEqualToAnchor:self.mini.widthAnchor multiplier:.74],[ml.bottomAnchor constraintEqualToAnchor:self.mini.topAnchor],[ml.trailingAnchor constraintEqualToAnchor:self.mini.trailingAnchor],[stage.heightAnchor constraintEqualToAnchor:stage.widthAnchor multiplier:.85]]];
+              UILabel *warning=[UILabel new];warning.text=@"Kísérleti 2D illesztés • változó kameraskála • nem kalibrált hőmérsékleti térkép. Lassan, párhuzamosan mozgasd a kamerát.";warning.textColor=UIColor.systemOrangeColor;warning.numberOfLines=0;warning.font=[UIFont systemFontOfSize:12];
+              self.scan=[self button:@"Szkennelés indítása" action:@selector(toggleScan)];
+              UIStackView *controls=[[UIStackView alloc]initWithArrangedSubviews:@[[self button:@"Csatlakozás" action:@selector(connect)],self.scan,[self button:@"Hőtérkép megnyitása" action:@selector(showMap)],[self button:@"Új mérés" action:@selector(resetScan)]]];controls.axis=UILayoutConstraintAxisVertical;controls.spacing=9;controls.distribution=UIStackViewDistributionFillEqually;
+              UIStackView *stack=[[UIStackView alloc]initWithArrangedSubviews:@[title,self.status,stage,warning,controls]];stack.axis=UILayoutConstraintAxisVertical;stack.spacing=12;stack.translatesAutoresizingMaskIntoConstraints=NO;[self.view addSubview:stack];
+              UILayoutGuide *safe=self.view.safeAreaLayoutGuide;[NSLayoutConstraint activateConstraints:@[[stack.topAnchor constraintEqualToAnchor:safe.topAnchor constant:12],[stack.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:16],[stack.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-16],[stack.bottomAnchor constraintLessThanOrEqualToAnchor:safe.bottomAnchor constant:-12],[controls.heightAnchor constraintEqualToConstant:188]]];
+              self.player=[VLCMediaPlayer new];self.player.drawable=self.video;
+          }
+          - (void)connect {
+              [self.player stop];self.player.drawable=self.video;
+              VLCMedia *m=[VLCMedia mediaWithURL:[NSURL URLWithString:@"rtsp://192.168.40.1:554/stream0"]];[m addOption:@":rtsp-tcp"];[m addOption:@":network-caching=300"];self.player.media=m;[self.player play];self.status.text=@"Kapcsolódás… Ha nincs kép, ellenőrizd a kamera Wi-Fi-jét.";
+          }
+          - (void)toggleScan {
+              if(self.recording){[self stopScan];self.status.text=@"Szkennelés leállítva. Nyisd meg az eddigi hőtérképet.";return;}
+              self.recording=YES;self.generation++;self.scan.configuration=[self config:@"Szkennelés leállítása"];
+              self.timer=[NSTimer scheduledTimerWithTimeInterval:1.0 target:self selector:@selector(capture) userInfo:nil repeats:YES];[self capture];
+          }
+          - (UIButtonConfiguration *)config:(NSString *)t { UIButtonConfiguration *c=self.scan.configuration;c.title=t;return c; }
+          - (void)stopScan {self.recording=NO;self.generation++;[self.timer invalidate];self.timer=nil;self.busy=NO;self.scan.configuration=[self config:@"Szkennelés indítása"];}
+          - (void)resetScan {[self stopScan];self.last=nil;self.mosaic=nil;self.mini.image=nil;self.accepted=0;self.status.text=@"Új mérés indítható.";}
+          - (void)capture {
+              if(!self.recording||self.busy)return;
+              if(![self.player isPlaying]){self.status.text=@"Nincs élő kép. Nyomj a Csatlakozás gombra.";return;}
+              self.busy=YES;NSString *path=[NSTemporaryDirectory() stringByAppendingPathComponent:[NSString stringWithFormat:@"%@.png",NSUUID.UUID.UUIDString]];
+              [self.player saveVideoSnapshotAt:path withWidth:0 andHeight:0];[self poll:path tries:0 generation:self.generation];
+          }
+          - (void)poll:(NSString *)path tries:(int)n generation:(NSInteger)g {
+              dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.18*NSEC_PER_SEC)),dispatch_get_main_queue(),^{
+                  if(g!=self.generation||!self.recording){[[NSFileManager defaultManager] removeItemAtPath:path error:nil];return;}
+                  UIImage *im=[UIImage imageWithContentsOfFile:path];
+                  if(im.CGImage){[[NSFileManager defaultManager] removeItemAtPath:path error:nil];self.busy=NO;[self append:cropFrame(im)];}
+                  else if(n<14){[self poll:path tries:n+1 generation:g];}
+                  else{self.busy=NO;self.status.text=@"A képkocka mentése sikertelen.";[[NSFileManager defaultManager] removeItemAtPath:path error:nil];}
+              });
+          }
+          - (void)append:(UIImage *)frame {
+              if(!frame)return;
+              if(!self.last){self.last=frame;self.mosaic=frame;self.lastPoint=CGPointZero;self.mini.image=frame;self.accepted=1;self.status.text=@"Első képkocka rögzítve. Mozgasd lassan a kamerát.";return;}
+              if(!CGSizeEqualToSize(frame.size,self.last.size)){self.status.text=@"A kép mérete megváltozott. Indíts új mérést.";return;}
+              unsigned char a[W*H],b[W*H];if(!gray(self.last,a)||!gray(frame,b))return;
+              double best=-2;int bx=0,by=0;
+              for(int dy=-20;dy<=20;dy++)for(int dx=-30;dx<=30;dx++){double s=score(a,b,dx,dy);if(s>best){best=s;bx=dx;by=dy;}}
+              double second=-2;for(int dy=-20;dy<=20;dy+=2)for(int dx=-30;dx<=30;dx+=2){if(abs(dx-bx)<=4&&abs(dy-by)<=4)continue;double s=score(a,b,dx,dy);if(s>second)second=s;}
+              if(best<.77||best-second<.025){self.status.text=@"Bizonytalan illesztés – térj vissza az utolsó részhez, mozgasd lassabban.";return;}
+              if(abs(bx)<3&&abs(by)<3){self.status.text=[NSString stringWithFormat:@"%ld képkocka • mozdítsd tovább lassan",(long)self.accepted];return;}
+              CGPoint p=CGPointMake(round(self.lastPoint.x+bx*frame.size.width/W),round(self.lastPoint.y+by*frame.size.height/H));
+              CGRect old=CGRectMake(0,0,self.mosaic.size.width,self.mosaic.size.height), next=(CGRect){p,frame.size};CGRect bounds=CGRectIntegral(CGRectUnion(old,next));
+              if(bounds.size.width>4096||bounds.size.height>4096||bounds.size.width*bounds.size.height>8000000){[self stopScan];self.status.text=@"Elérted a tesztverzió mérethatárát. Mentsd a képet.";return;}
+              UIGraphicsImageRendererFormat *f=[UIGraphicsImageRendererFormat defaultFormat];f.scale=1;f.opaque=NO;
+              UIGraphicsImageRenderer *r=[[UIGraphicsImageRenderer alloc]initWithSize:bounds.size format:f];
+              UIImage *merged=[r imageWithActions:^(UIGraphicsImageRendererContext *ctx){[self.mosaic drawAtPoint:CGPointMake(-bounds.origin.x,-bounds.origin.y)];[frame drawAtPoint:CGPointMake(p.x-bounds.origin.x,p.y-bounds.origin.y)];}];
+              self.last=frame;self.lastPoint=CGPointMake(p.x-bounds.origin.x,p.y-bounds.origin.y);self.mosaic=merged;self.mini.image=merged;self.accepted++;
+              self.status.text=[NSString stringWithFormat:@"%ld illesztett képkocka • minitérkép frissítve",(long)self.accepted];
+          }
+          - (void)showMap {
+              if(!self.mosaic){self.status.text=@"Még nincs rögzített hőtérkép.";return;}
+              [self stopScan];UIActivityViewController *vc=[[UIActivityViewController alloc]initWithActivityItems:@[self.mosaic] applicationActivities:nil];
+              UIViewController *preview=[UIViewController new];preview.view.backgroundColor=UIColor.blackColor;
+              UIScrollView *scroll=[UIScrollView new];scroll.translatesAutoresizingMaskIntoConstraints=NO;[preview.view addSubview:scroll];UIImageView *img=[[UIImageView alloc]initWithImage:self.mosaic];img.contentMode=UIViewContentModeScaleAspectFit;img.translatesAutoresizingMaskIntoConstraints=NO;[scroll addSubview:img];
+              UIButton *close=[self button:@"Bezárás" action:@selector(closeMap)];UIButton *share=[UIButton buttonWithType:UIButtonTypeSystem];[share setTitle:@"Mentés / megosztás" forState:UIControlStateNormal];[share addAction:[UIAction actionWithHandler:^(__kindof UIAction *a){[preview presentViewController:vc animated:YES completion:nil];}] forControlEvents:UIControlEventTouchUpInside];UIStackView *bar=[[UIStackView alloc]initWithArrangedSubviews:@[close,share]];bar.spacing=12;bar.distribution=UIStackViewDistributionFillEqually;bar.translatesAutoresizingMaskIntoConstraints=NO;[preview.view addSubview:bar];
+              UILayoutGuide *s=preview.view.safeAreaLayoutGuide;[NSLayoutConstraint activateConstraints:@[[bar.topAnchor constraintEqualToAnchor:s.topAnchor constant:10],[bar.leadingAnchor constraintEqualToAnchor:s.leadingAnchor constant:10],[bar.trailingAnchor constraintEqualToAnchor:s.trailingAnchor constant:-10],[bar.heightAnchor constraintEqualToConstant:44],[scroll.topAnchor constraintEqualToAnchor:bar.bottomAnchor constant:12],[scroll.bottomAnchor constraintEqualToAnchor:s.bottomAnchor],[scroll.leadingAnchor constraintEqualToAnchor:s.leadingAnchor],[scroll.trailingAnchor constraintEqualToAnchor:s.trailingAnchor],[img.topAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.topAnchor],[img.bottomAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.bottomAnchor],[img.leadingAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.leadingAnchor],[img.trailingAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.trailingAnchor],[img.widthAnchor constraintEqualToAnchor:scroll.frameLayoutGuide.widthAnchor],[img.heightAnchor constraintEqualToAnchor:img.widthAnchor multiplier:self.mosaic.size.height/self.mosaic.size.width]]];
+              [self presentViewController:preview animated:YES completion:nil];
+          }
+          - (void)closeMap {[self dismissViewControllerAnimated:YES completion:nil];}
+          @end
+          @interface TSSceneDelegate : UIResponder <UIWindowSceneDelegate>
+          @property(nonatomic,strong) UIWindow *window;
+          @end
+          @implementation TSSceneDelegate
+          - (void)scene:(UIScene *)scene willConnectToSession:(UISceneSession *)session options:(UISceneConnectionOptions *)opts {
+              if(![scene isKindOfClass:UIWindowScene.class])return;self.window=[[UIWindow alloc]initWithWindowScene:(UIWindowScene *)scene];self.window.rootViewController=[TSController new];[self.window makeKeyAndVisible];
+          }
+          @end
+          @interface TSAppDelegate : UIResponder <UIApplicationDelegate>
+          @end
+          @implementation TSAppDelegate
+          @end
+          int main(int argc,char *argv[]){@autoreleasepool{return UIApplicationMain(argc,argv,nil,NSStringFromClass(TSAppDelegate.class));}}
+          THERMOSCAN_EOF
+          if ! command -v xcodegen >/dev/null; then brew install xcodegen; fi
+          xcodegen generate
+          pod install
+          xcodebuild -workspace ThermoScan.xcworkspace -scheme ThermoScan -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath build CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO build
+          mkdir -p Payload
+          cp -R build/Build/Products/Release-iphoneos/ThermoScan.app Payload/
+          ditto -c -k --keepParent Payload ThermoScan.ipa
+          unzip -t ThermoScan.ipa
+      - name: Downloadable IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: ThermoScan-IPA
+          path: ThermoScan.ipa
+          retention-days: 7
