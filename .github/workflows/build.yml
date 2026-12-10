@@ -6,7 +6,7 @@ permissions:
 jobs:
   build:
     runs-on: macos-15
-    timeout-minutes: 30
+    timeout-minutes: 60
     steps:
       - name: Build unsigned ThermoScan
         shell: bash
@@ -29,12 +29,15 @@ jobs:
                   CLANG_ENABLE_OBJC_ARC: YES
                   TARGETED_DEVICE_FAMILY: 1
                   CODE_SIGNING_ALLOWED: NO
+                  FRAMEWORK_SEARCH_PATHS: ["$(inherited)", "$(PROJECT_DIR)/Vendor"]
+                  OTHER_LDFLAGS: ["$(inherited)", "-framework", "TSFFmpeg"]
+                  LD_RUNPATH_SEARCH_PATHS: ["$(inherited)", "@executable_path/Frameworks"]
               info:
                 path: Info.plist
                 properties:
                   CFBundleDisplayName: ThermoScan
-                  CFBundleShortVersionString: '0.4'
-                  CFBundleVersion: '4'
+                  CFBundleShortVersionString: '0.5'
+                  CFBundleVersion: '5'
                   NSLocalNetworkUsageDescription: A saját TP2 Plus hőkamera élő képének fogadása.
                   UILaunchScreen: {}
                   UIApplicationSceneManifest:
@@ -96,7 +99,7 @@ jobs:
           @end
           @implementation TSLogger
           - (instancetype)init {if((self=[super init])){_level=kVLCLogLevelDebug;_lines=[NSMutableArray new];}return self;}
-          - (void)add:(NSString *)line {@synchronized(self){[self.lines addObject:line];if(self.lines.count>500)[self.lines removeObjectAtIndex:0];}}
+          - (void)add:(NSString *)line {@synchronized(self){[self.lines addObject:[NSString stringWithFormat:@"%.3f %@",NSDate.date.timeIntervalSince1970,line]];if(self.lines.count>8000)[self.lines removeObjectAtIndex:0];}}
           - (NSString *)report {@synchronized(self){return [self.lines componentsJoinedByString:@"\n"];}}
           - (void)handleMessage:(NSString *)message logLevel:(VLCLogLevel)level context:(VLCLogContext *)context {
               if(level<=kVLCLogLevelWarning || [context.module containsString:@"live555"] || [context.module containsString:@"rtsp"]){
@@ -104,7 +107,42 @@ jobs:
               }
           }
           @end
+          static NSArray<NSDictionary *> *profiles(void) {
+              return @[
+                @{@"n":@"VLC UDP • szoftver • 350 ms",@"t":@"udp",@"h":@NO,@"p":@350},
+                @{@"n":@"VLC UDP • szoftver • 150 ms",@"t":@"udp",@"h":@NO,@"p":@150},
+                @{@"n":@"VLC UDP • szoftver • 700 ms",@"t":@"udp",@"h":@NO,@"p":@700},
+                @{@"n":@"VLC TCP • szoftver • 350 ms",@"t":@"tcp",@"h":@NO,@"p":@350},
+                @{@"n":@"VLC TCP • szoftver • 1000 ms",@"t":@"tcp",@"h":@NO,@"p":@1000},
+                @{@"n":@"VLC UDP • hardver/auto • 350 ms",@"t":@"udp",@"h":@YES,@"p":@350},
+                @{@"n":@"VLC TCP • hardver/auto • 350 ms",@"t":@"tcp",@"h":@YES,@"p":@350},
+                @{@"n":@"VLC alapbeállítás",@"t":@"auto",@"h":@YES,@"p":@(-1)},
+                @{@"n":@"VLC UDP • szoftver • óra szinkron nélkül",@"t":@"udp",@"h":@NO,@"p":@350,@"clock":@YES},
+                @{@"n":@"FFmpeg UDP • 0 ms",@"t":@"udp",@"p":@0,@"ff":@YES},
+                @{@"n":@"FFmpeg UDP • 100 ms",@"t":@"udp",@"p":@100,@"ff":@YES},
+                @{@"n":@"FFmpeg UDP • 500 ms",@"t":@"udp",@"p":@500,@"ff":@YES},
+                @{@"n":@"FFmpeg TCP • 0 ms",@"t":@"tcp",@"p":@0,@"ff":@YES},
+                @{@"n":@"FFmpeg TCP • 500 ms",@"t":@"tcp",@"p":@500,@"ff":@YES}
+              ];
+          }
+          extern int TSFFRun(NSString *, BOOL, int, BOOL (^)(void), void (^)(UIImage *), void (^)(int), void (^)(NSString *));
+          @interface TSFFSession : NSObject
+          @property(atomic) BOOL cancelled, finished;
+          @property(atomic) NSInteger frames, rendered, bytes;
+          @end
+          @implementation TSFFSession
+          @end
+
           @interface TSController : UIViewController
+          @property(nonatomic,strong) UIImageView *ffImage;
+          @property(nonatomic,strong) UIImage *lastFFImage;
+          @property(nonatomic,strong) TSFFSession *ff;
+          @property(nonatomic,strong) dispatch_queue_t ffQueue;
+          @property(nonatomic,strong) NSDictionary *profile, *bestProfile;
+          @property(nonatomic,strong) NSMutableArray<NSString *> *results;
+          @property(nonatomic) BOOL testing, wasFresh;
+          @property(nonatomic) NSInteger testIndex, activeTicks, stalls;
+          @property(nonatomic) double firstFrame, bestScore, testDuration;
           @property(nonatomic,strong) VLCMediaPlayer *player;
           @property(nonatomic,strong) UIView *video;
           @property(nonatomic,strong) UIImageView *mini;
@@ -144,12 +182,14 @@ jobs:
               [b addTarget:self action:action forControlEvents:UIControlEventTouchUpInside];return b;
           }
           - (void)viewDidLoad {
-              [super viewDidLoad];self.logger=[TSLogger new];self.view.backgroundColor=[UIColor colorWithWhite:.075 alpha:1];
-              UILabel *title=[UILabel new];title.text=@"ThermoScan  •  0.4";title.font=[UIFont boldSystemFontOfSize:27];title.textColor=UIColor.whiteColor;
-              self.status=[UILabel new];self.status.text=@"TP2 Plus • Csatlakozz a kamera Wi-Fi-jéhez";self.status.textColor=UIColor.lightGrayColor;self.status.numberOfLines=0;self.status.font=[UIFont systemFontOfSize:14];
+              [super viewDidLoad];self.logger=[TSLogger new];self.ffQueue=dispatch_queue_create("ThermoScan.FFmpeg",DISPATCH_QUEUE_SERIAL);self.view.backgroundColor=[UIColor colorWithWhite:.075 alpha:1];
+              UILabel *title=[UILabel new];title.text=@"ThermoScan  •  0.5 LAB";title.font=[UIFont boldSystemFontOfSize:27];title.textColor=UIColor.whiteColor;
+              self.status=[UILabel new];self.status.text=@"TP2 Plus • Csatlakozz a kamera Wi-Fi-jéhez";self.status.textColor=UIColor.lightGrayColor;self.status.numberOfLines=0;self.status.font=[UIFont systemFontOfSize:12];
               self.video=[UIView new];self.video.backgroundColor=UIColor.blackColor;self.video.clipsToBounds=YES;self.video.layer.cornerRadius=10;
               UIView *stage=[UIView new];[stage addSubview:self.video];self.video.translatesAutoresizingMaskIntoConstraints=NO;
               [NSLayoutConstraint activateConstraints:@[[self.video.topAnchor constraintEqualToAnchor:stage.topAnchor],[self.video.bottomAnchor constraintEqualToAnchor:stage.bottomAnchor],[self.video.leadingAnchor constraintEqualToAnchor:stage.leadingAnchor],[self.video.trailingAnchor constraintEqualToAnchor:stage.trailingAnchor]]];
+              self.ffImage=[UIImageView new];self.ffImage.contentMode=UIViewContentModeScaleAspectFit;self.ffImage.backgroundColor=UIColor.blackColor;self.ffImage.hidden=YES;self.ffImage.translatesAutoresizingMaskIntoConstraints=NO;[stage addSubview:self.ffImage];
+              [NSLayoutConstraint activateConstraints:@[[self.ffImage.topAnchor constraintEqualToAnchor:stage.topAnchor],[self.ffImage.bottomAnchor constraintEqualToAnchor:stage.bottomAnchor],[self.ffImage.leadingAnchor constraintEqualToAnchor:stage.leadingAnchor],[self.ffImage.trailingAnchor constraintEqualToAnchor:stage.trailingAnchor]]];
               self.mini=[UIImageView new];self.mini.backgroundColor=[UIColor colorWithWhite:.12 alpha:1];self.mini.contentMode=UIViewContentModeScaleAspectFit;self.mini.layer.borderWidth=1;self.mini.layer.borderColor=UIColor.lightGrayColor.CGColor;self.mini.layer.cornerRadius=6;self.mini.clipsToBounds=YES;self.mini.userInteractionEnabled=YES;
               [self.mini addGestureRecognizer:[[UITapGestureRecognizer alloc]initWithTarget:self action:@selector(showMap)]];
               UILabel *ml=[UILabel new];ml.text=@" EDDIGI HŐKÉP ";ml.textColor=UIColor.whiteColor;ml.backgroundColor=[UIColor colorWithWhite:.1 alpha:.9];ml.font=[UIFont boldSystemFontOfSize:10];
@@ -160,114 +200,130 @@ jobs:
               UIStackView *controls=[[UIStackView alloc]initWithArrangedSubviews:@[[self button:@"Csatlakozás" action:@selector(connect)],self.scan,[self button:@"Hőtérkép megnyitása" action:@selector(showMap)],[self button:@"Új mérés" action:@selector(resetScan)]]];controls.axis=UILayoutConstraintAxisVertical;controls.spacing=9;controls.distribution=UIStackViewDistributionFillEqually;
               UIStackView *stack=[[UIStackView alloc]initWithArrangedSubviews:@[title,self.status,stage,warning,controls]];stack.axis=UILayoutConstraintAxisVertical;stack.spacing=12;stack.translatesAutoresizingMaskIntoConstraints=NO;[self.view addSubview:stack];
               UILayoutGuide *safe=self.view.safeAreaLayoutGuide;[NSLayoutConstraint activateConstraints:@[[stack.topAnchor constraintEqualToAnchor:safe.topAnchor constant:12],[stack.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:16],[stack.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-16],[stack.bottomAnchor constraintLessThanOrEqualToAnchor:safe.bottomAnchor constant:-12],[controls.heightAnchor constraintEqualToConstant:188]]];
-              self.status.text=@"TP2 Plus • válaszd a Csatlakozás gombot.";
+              self.status.text=@"TP2 Plus • Csatlakozás → automatikus teszt vagy kézi mód.";
           }
           - (void)connect {
-              UIAlertController *a=[UIAlertController alertControllerWithTitle:@"Kamera kapcsolódása" message:@"Először az UDP + hardver (automatikus) módot próbáld. A szkennelés újracsatlakozáskor szünetel, majd folytatódik." preferredStyle:UIAlertControllerStyleAlert];
-              NSArray<NSNumber *> *modes=@[@1,@5,@2,@3,@4,@0];
-              NSArray<NSString *> *names=@[@"UDP + hardver (automatikus)",@"UDP + hardver (1000 ms)",@"TCP + hardver",@"UDP + szoftver",@"TCP + szoftver",@"VLC alapbeállítás"];
-              for(NSInteger i=0;i<names.count;i++) {
-                  [a addAction:[UIAlertAction actionWithTitle:names[i] style:UIAlertActionStyleDefault handler:^(UIAlertAction *action){self.retries=0;self.automaticFallback=(i==0);self.requestedConnection=YES;[self startConnection:modes[i].integerValue label:names[i]];}]];
-              }
-              [a addAction:[UIAlertAction actionWithTitle:@"Hibanapló megosztása" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action){[self shareLog];}]];
-              [a addAction:[UIAlertAction actionWithTitle:@"Kapcsolat leállítása" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *action){[self disconnect];}]];
+              UIAlertController *a=[UIAlertController alertControllerWithTitle:@"Kapcsolati labor" message:@"Automatikus teszt: 14 profil egymás után. A kamera maradjon Wi-Fi-n. A teszt közben ne szkennelj." preferredStyle:UIAlertControllerStyleAlert];
+              [a addAction:[UIAlertAction actionWithTitle:@"Automatikus teszt (14 mód)" style:UIAlertActionStyleDefault handler:^(UIAlertAction *x){[self testMenu];}]];
+              [a addAction:[UIAlertAction actionWithTitle:@"VLC módok" style:UIAlertActionStyleDefault handler:^(UIAlertAction *x){[self chooseEngine:NO];}]];
+              [a addAction:[UIAlertAction actionWithTitle:@"FFmpeg módok" style:UIAlertActionStyleDefault handler:^(UIAlertAction *x){[self chooseEngine:YES];}]];
+              [a addAction:[UIAlertAction actionWithTitle:@"Egyéni beállítás" style:UIAlertActionStyleDefault handler:^(UIAlertAction *x){[self customMode];}]];
+              [a addAction:[UIAlertAction actionWithTitle:@"Legjobb tesztmód indítása" style:UIAlertActionStyleDefault handler:^(UIAlertAction *x){if(self.bestProfile)[self manual:self.bestProfile];else self.status.text=@"Még nincs teszteredmény.";}]];
+              [a addAction:[UIAlertAction actionWithTitle:@"Hibanapló megosztása" style:UIAlertActionStyleDefault handler:^(UIAlertAction *x){[self shareLog];}]];
+              [a addAction:[UIAlertAction actionWithTitle:@"Kapcsolat / teszt leállítása" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *x){[self disconnect];}]];
               [a addAction:[UIAlertAction actionWithTitle:@"Mégsem" style:UIAlertActionStyleCancel handler:nil]];
               [self presentViewController:a animated:YES completion:nil];
           }
-          - (void)disconnect {
-              self.requestedConnection=NO;self.connectionID++;self.freshVideo=NO;
-              [self stopScan];[self.connectionTimer invalidate];self.connectionTimer=nil;
+          - (void)chooseEngine:(BOOL)ff {
+              UIAlertController *a=[UIAlertController alertControllerWithTitle:ff?@"FFmpeg":@"VLC" message:@"Kézi kapcsolódási mód" preferredStyle:UIAlertControllerStyleActionSheet];
+              for(NSDictionary *p in profiles())if([p[@"ff"] boolValue]==ff)[a addAction:[UIAlertAction actionWithTitle:p[@"n"] style:UIAlertActionStyleDefault handler:^(UIAlertAction *x){[self manual:p];}]];
+              [a addAction:[UIAlertAction actionWithTitle:@"Mégsem" style:UIAlertActionStyleCancel handler:nil]];
+              [self presentViewController:a animated:YES completion:nil];
+          }
+          - (void)customMode {
+              UIAlertController *a=[UIAlertController alertControllerWithTitle:@"Egyéni kapcsolat" message:@"VLC: puffer ms. FFmpeg: max_delay ms. 0–5000 közötti érték." preferredStyle:UIAlertControllerStyleAlert];
+              [a addTextFieldWithConfigurationHandler:^(UITextField *t){t.text=@"350";t.keyboardType=UIKeyboardTypeNumberPad;}];
+              NSArray *options=@[@[@"VLC UDP szoftver",@"udp",@NO,@NO],@[@"VLC TCP szoftver",@"tcp",@NO,@NO],@[@"VLC UDP auto",@"udp",@YES,@NO],@[@"VLC TCP auto",@"tcp",@YES,@NO],@[@"FFmpeg UDP",@"udp",@NO,@YES],@[@"FFmpeg TCP",@"tcp",@NO,@YES]];
+              for(NSArray *o in options)[a addAction:[UIAlertAction actionWithTitle:o[0] style:UIAlertActionStyleDefault handler:^(UIAlertAction *x){NSInteger n=MAX(0,MIN(5000,a.textFields.firstObject.text.integerValue));[self manual:@{@"n":[NSString stringWithFormat:@"%@ • %ld ms",o[0],(long)n],@"t":o[1],@"h":o[2],@"ff":o[3],@"p":@(n)}];}]];
+              [a addAction:[UIAlertAction actionWithTitle:@"Mégsem" style:UIAlertActionStyleCancel handler:nil]];[self presentViewController:a animated:YES completion:nil];
+          }
+          - (void)stopEngine {
+              self.connectionID++;self.freshVideo=NO;self.generation++;self.busy=NO;
+              [self.connectionTimer invalidate];self.connectionTimer=nil;
+              self.ff.cancelled=YES;self.ff=nil;self.ffImage.image=nil;self.ffImage.hidden=YES;self.lastFFImage=nil;
               if(self.player){[self.player stop];self.player.drawable=nil;self.player=nil;}
-              UIApplication.sharedApplication.idleTimerDisabled=NO;
-              self.status.text=@"Kapcsolat leállítva.";
+          }
+          - (void)disconnect {
+              self.testing=NO;self.requestedConnection=NO;[self stopEngine];[self stopScan];UIApplication.sharedApplication.idleTimerDisabled=NO;
+              self.status.text=@"Kapcsolat / teszt leállítva. Eddigi hőtérkép megmaradt.";
           }
           - (void)shareLog {
-              NSString *report=[NSString stringWithFormat:@"ThermoScan 0.4\n%@\n%@",self.status.text,[self.logger report]];
-              NSString *path=[NSTemporaryDirectory() stringByAppendingPathComponent:@"ThermoScan-hibanaplo.txt"];
+              NSString *report=[NSString stringWithFormat:@"ThermoScan 0.5 LAB\n%@\nTESZTEREDMÉNYEK:\n%@\nNAPLÓ:\n%@",self.status.text,[self.results componentsJoinedByString:@"\n"] ?: @"",[self.logger report]];
+              NSString *path=[NSTemporaryDirectory() stringByAppendingPathComponent:@"ThermoScan-0.5-hibanaplo.txt"];
               if(![report writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil])return;
-              UIActivityViewController *vc=[[UIActivityViewController alloc]initWithActivityItems:@[[NSURL fileURLWithPath:path]] applicationActivities:nil];
-              [self presentViewController:vc animated:YES completion:nil];
+              UIActivityViewController *vc=[[UIActivityViewController alloc]initWithActivityItems:@[[NSURL fileURLWithPath:path]] applicationActivities:nil];[self presentViewController:vc animated:YES completion:nil];
           }
-          - (void)startConnection:(NSInteger)mode label:(NSString *)label {
-              // Keep mosaic, last accepted frame and scan timer across reconnects.
-              self.generation++;self.busy=NO;self.snapshotFailures=0;
-              [self.connectionTimer invalidate];self.connectionTimer=nil;
-              NSInteger token=++self.connectionID;self.freshVideo=NO;self.mode=mode;self.connectionMode=label;
-              VLCMediaPlayer *old=self.player;
-              if(old){[old stop];old.drawable=nil;}
-              self.player=nil;
-              self.status.text=[NSString stringWithFormat:@"%@ • Kapcsolódás (%ld/5)…%@",label,(long)(self.retries+1),self.recording?@" • mérés megőrizve":@""];
-              UIApplication.sharedApplication.idleTimerDisabled=YES;
-              // Give the camera time to release the previous RTSP session.
-              dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(1.5*NSEC_PER_SEC)),dispatch_get_main_queue(),^{
+          - (void)manual:(NSDictionary *)p {self.testing=NO;self.retries=0;self.requestedConnection=YES;[self startProfile:p];}
+          - (void)testMenu {
+              UIAlertController *a=[UIAlertController alertControllerWithTitle:@"Teszt időtartama" message:@"A gyors teszt kiszűri a nem működő módokat. A tartósteszt a kb. 3 perc utáni megszakadást is vizsgálja. Sikertelen profilnál hamarabb továbblép." preferredStyle:UIAlertControllerStyleAlert];
+              [a addAction:[UIAlertAction actionWithTitle:@"Gyors • 60 mp/mód" style:UIAlertActionStyleDefault handler:^(UIAlertAction *x){[self beginTest:60];}]];
+              [a addAction:[UIAlertAction actionWithTitle:@"Tartós • 240 mp/mód" style:UIAlertActionStyleDefault handler:^(UIAlertAction *x){[self beginTest:240];}]];
+              [a addAction:[UIAlertAction actionWithTitle:@"Mégsem" style:UIAlertActionStyleCancel handler:nil]];[self presentViewController:a animated:YES completion:nil];
+          }
+          - (void)beginTest:(double)duration {
+              self.testDuration=duration;
+              [self stopScan];self.testing=YES;self.requestedConnection=YES;self.testIndex=0;self.bestScore=-1;self.bestProfile=nil;self.results=[NSMutableArray new];self.retries=0;
+              [self.logger add:[NSString stringWithFormat:@"=== AUTOMATIKUS TESZT • %.0f mp/mód ===",duration]];[self startProfile:profiles()[0]];
+          }
+          - (void)finishProfile:(NSString *)why elapsed:(double)elapsed frames:(NSInteger)frames bytes:(NSInteger)bytes {
+              double score=self.activeTicks; // equal observation windows, reward actual progressing output
+              if(self.firstFrame>0)score+=MAX(0,1.0-self.firstFrame/self.testDuration);else score=-1;
+              NSString *line=[NSString stringWithFormat:@"%02ld %@ | %.0fs | első kép %.1fs (-1=nincs) | aktív %lds | szünet %lds | %ld kép | %ld KB | %@",(long)self.testIndex+1,self.profile[@"n"],elapsed,self.firstFrame,(long)self.activeTicks,(long)self.stalls,(long)frames,(long)(bytes/1024),why];
+              [self.results addObject:line];[self.logger add:line];
+              if(self.activeTicks>=5&&score>self.bestScore){self.bestScore=score;self.bestProfile=self.profile;}
+              self.testIndex++;
+              if(self.testIndex>=profiles().count){self.testing=NO;self.requestedConnection=NO;[self stopEngine];UIApplication.sharedApplication.idleTimerDisabled=NO;
+                  self.status.text=self.bestProfile?[NSString stringWithFormat:@"Teszt kész. Legjobb jelölt: %@ • Csatlakozás → Legjobb tesztmód indítása / Hibanapló",self.bestProfile[@"n"]]:@"Teszt kész. Nincs elég stabil jelölt. Oszd meg a hibanaplót.";return;}
+              [self startProfile:profiles()[self.testIndex]];
+          }
+          - (void)startProfile:(NSDictionary *)p {
+              [self stopEngine];NSInteger token=self.connectionID;self.profile=p;self.connectionMode=p[@"n"];self.firstFrame=-1;self.activeTicks=0;self.stalls=0;self.wasFresh=NO;
+              self.status.text=[NSString stringWithFormat:@"%@ • kapcsolódás…",self.connectionMode];UIApplication.sharedApplication.idleTimerDisabled=YES;
+              dispatch_after(dispatch_time(DISPATCH_TIME_NOW,3*NSEC_PER_SEC),dispatch_get_main_queue(),^{
                   if(token!=self.connectionID||!self.requestedConnection)return;
-                  [self.view layoutIfNeeded];
-                  self.player=[VLCMediaPlayer new];
-                  self.player.libraryInstance.loggers=@[self.logger];
-                  self.player.drawable=self.video;
-                  VLCMedia *m=[VLCMedia mediaWithURL:[NSURL URLWithString:@"rtsp://192.168.40.1:554/stream0"]];
-                  if(mode==2||mode==4)[m addOption:@":rtsp-tcp"];
-                  if(mode==1||mode==3||mode==5)[m addOption:@":no-rtsp-tcp"];
-                  if(mode==3||mode==4)[m addOption:@":avcodec-hw=none"];
-                  // Hardware decoding is left at VLC's platform default for modes 0,1,2,5.
-                  // 300 ms is a test value, not a measured match to VLC iOS preferences.
-                  if(mode!=0){
-                      [m addOption:(mode==5?@":network-caching=1000":@":network-caching=300")];
-                      [m addOption:@":no-audio"];
+                  [self.view layoutIfNeeded];self.connectionStarted=[NSDate date];self.lastFrameAt=self.connectionStarted;self.lastDecodedAt=self.connectionStarted;self.lastDataAt=self.connectionStarted;self.lastFrames=0;self.lastDecoded=0;self.lastBytes=0;self.stableSince=nil;
+                  [self.logger add:[NSString stringWithFormat:@"START %@",self.connectionMode]];
+                  if([p[@"ff"] boolValue]){
+                      self.ffImage.hidden=NO;TSFFSession *session=[TSFFSession new];self.ff=session;
+                      __weak TSController *weakSelf=self;TSLogger *logger=self.logger;dispatch_semaphore_t pending=dispatch_semaphore_create(1);
+                      dispatch_async(self.ffQueue,^{
+                          TSFFRun(@"rtsp://192.168.40.1:554/stream0",[p[@"t"] isEqual:@"tcp"],[p[@"p"] intValue],^BOOL{return session.cancelled;},^(UIImage *im){
+                              session.frames++;
+                              if(dispatch_semaphore_wait(pending,DISPATCH_TIME_NOW)!=0)return;
+                              dispatch_async(dispatch_get_main_queue(),^{TSController *s=weakSelf;if(s&&s.connectionID==token&&!session.cancelled){s.ffImage.image=im;s.lastFFImage=im;s.lastFrameAt=[NSDate date];session.rendered++;}dispatch_semaphore_signal(pending);});
+                          },^(int n){session.bytes+=n;},^(NSString *m){[logger add:m];});session.finished=YES;
+                      });
+                  }else{
+                      self.player=[VLCMediaPlayer new];self.player.libraryInstance.loggers=@[self.logger];self.player.drawable=self.video;
+                      VLCMedia *m=[VLCMedia mediaWithURL:[NSURL URLWithString:@"rtsp://192.168.40.1:554/stream0"]];
+                      if([p[@"t"] isEqual:@"tcp"])[m addOption:@":rtsp-tcp"];else if([p[@"t"] isEqual:@"udp"])[m addOption:@":no-rtsp-tcp"];
+                      if(![p[@"h"] boolValue])[m addOption:@":avcodec-hw=none"];
+                      if([p[@"p"] intValue]>=0)[m addOption:[NSString stringWithFormat:@":network-caching=%@",p[@"p"]]];
+                      if([p[@"clock"] boolValue]){[m addOption:@":clock-jitter=0"];[m addOption:@":clock-synchro=0"];}
+                      self.player.media=m;[self.player play];
                   }
-                  self.player.media=m;self.connectionStarted=[NSDate date];self.lastFrameAt=self.connectionStarted;self.lastDecodedAt=self.connectionStarted;self.lastDataAt=self.connectionStarted;self.lastFrames=0;self.lastDecoded=0;self.lastBytes=0;self.stableSince=nil;
-                  [self.logger add:[NSString stringWithFormat:@"START %@ attempt %ld",label,(long)(self.retries+1)]];
-                  [self.player play];
-                  self.connectionTimer=[NSTimer scheduledTimerWithTimeInterval:1.0 target:self selector:@selector(checkConnection:) userInfo:nil repeats:YES];
+                  self.connectionTimer=[NSTimer scheduledTimerWithTimeInterval:1 target:self selector:@selector(checkConnection:) userInfo:nil repeats:YES];
               });
           }
           - (void)checkConnection:(NSTimer *)timer {
-              if(timer!=self.connectionTimer||!self.player||!self.requestedConnection)return;
-              if(UIApplication.sharedApplication.applicationState!=UIApplicationStateActive)return;
-              CGSize size=self.player.videoSize;
-              VLCMediaPlayerState state=self.player.state;
-              VLCMediaStats stats=self.player.media.statistics;
-              NSInteger frames=stats.displayedPictures, decoded=stats.decodedVideo, bytes=stats.demuxReadBytes;
-              double elapsed=-[self.connectionStarted timeIntervalSinceNow];
-              if(frames!=self.lastFrames){if(frames>self.lastFrames)self.lastFrameAt=[NSDate date];self.lastFrames=frames;}
-              if(decoded!=self.lastDecoded){if(decoded>self.lastDecoded)self.lastDecodedAt=[NSDate date];self.lastDecoded=decoded;}
-              if(bytes!=self.lastBytes){if(bytes>self.lastBytes)self.lastDataAt=[NSDate date];self.lastBytes=bytes;}
-              double stale=-[self.lastFrameAt timeIntervalSinceNow];
-              double decodeStale=-[self.lastDecodedAt timeIntervalSinceNow];
-              double dataStale=-[self.lastDataAt timeIntervalSinceNow];
-              BOOL hasSize=size.width>0&&size.height>0;
-              // Some VLC builds report no displayed pictures; allow a progressing decoder
-              // with valid dimensions as a candidate, but confirm with snapshot capture.
-              BOOL displayed=frames>0&&stale<4;
-              BOOL decoding=decoded>0&&decodeStale<4&&hasSize;
-              self.freshVideo=(displayed||decoding)&&[self.player isPlaying];
-              if(self.freshVideo){if(!self.stableSince)self.stableSince=[NSDate date];if(-[self.stableSince timeIntervalSinceNow]>15)self.retries=0;}
-              else self.stableSince=nil;
-              NSString *stateName=VLCMediaPlayerStateToString(state) ?: @"Ismeretlen";
-              NSString *detail=[NSString stringWithFormat:@"%@ • %@ • %.0f × %.0f • %d dekódolt / %d megjelenített • %d KB",self.connectionMode,stateName,size.width,size.height,stats.decodedVideo,stats.displayedPictures,stats.demuxReadBytes/1024];
+              if(timer!=self.connectionTimer||!self.requestedConnection||UIApplication.sharedApplication.applicationState!=UIApplicationStateActive)return;
+              double elapsed=-[self.connectionStarted timeIntervalSinceNow];NSInteger frames=0,decoded=0,bytes=0;BOOL ended=NO;NSString *stateName;CGSize size=CGSizeZero;
+              if(self.ff){frames=self.ff.rendered;decoded=self.ff.frames;bytes=self.ff.bytes;ended=self.ff.finished;stateName=ended?@"FFmpeg leállt":@"FFmpeg fogadás";size=self.lastFFImage.size;}
+              else if(self.player){VLCMediaStats st=self.player.media.statistics;frames=st.displayedPictures;decoded=st.decodedVideo;bytes=st.demuxReadBytes;size=self.player.videoSize;VLCMediaPlayerState state=self.player.state;stateName=VLCMediaPlayerStateToString(state) ?: @"?";ended=state==VLCMediaPlayerStateStopped||state==VLCMediaPlayerStateEnded||state==VLCMediaPlayerStateError;}
+              else return;
+              BOOL progressed=frames>self.lastFrames;BOOL decodedProgress=decoded>self.lastDecoded;
+              if(progressed&&!self.ff)self.lastFrameAt=[NSDate date];if(decodedProgress)self.lastDecodedAt=[NSDate date];if(bytes>self.lastBytes)self.lastDataAt=[NSDate date];
+              self.lastFrames=frames;self.lastDecoded=decoded;self.lastBytes=bytes;
+              double stale=-[self.lastFrameAt timeIntervalSinceNow];double dataStale=-[self.lastDataAt timeIntervalSinceNow];
+              BOOL output=self.ff?(self.lastFFImage!=nil&&stale<3):(frames>0&&stale<3&&decoded>0);
+              self.freshVideo=output&&!ended;
+              BOOL activeTick=self.freshVideo&&progressed&&decodedProgress;
+              if(activeTick){if(self.firstFrame<0)self.firstFrame=elapsed;self.activeTicks++;if(!self.stableSince)self.stableSince=[NSDate date];if(-[self.stableSince timeIntervalSinceNow]>30)self.retries=0;}
+              else {if(self.wasFresh)self.stalls++;self.stableSince=nil;}self.wasFresh=activeTick;
+              NSString *detail=[NSString stringWithFormat:@"%@ • %@ • %.0fs • %.0f×%.0f • %ld dek/%ld kép • %ld KB",self.connectionMode,stateName,elapsed,size.width,size.height,(long)decoded,(long)frames,(long)(bytes/1024)];
               [self.logger add:detail];
-              if(!self.recording)self.status.text=[NSString stringWithFormat:@"%@\n%@",displayed?@"ÉLŐ KÉP":(self.freshVideo?@"Dekódolás folyamatban":@"Kapcsolódás / várakozás"),detail];
-              else if(!self.freshVideo)self.status.text=@"A kép szünetel • eddigi hőtérkép megőrizve. Tartsd a kamerát az utolsó területen.";
-              BOOL ended=state==VLCMediaPlayerStateStopped||state==VLCMediaPlayerStateEnded||state==VLCMediaPlayerStateError;
-              BOOL hadFrames=decoded>0||frames>0;
-              BOOL stalled=hadFrames?(decodeStale>15&&stale>15):(elapsed>50&&dataStale>20);
-              BOOL noOutput=elapsed>60&&!self.freshVideo&&stale>30;
-              if((ended&&elapsed>5)||stalled||noOutput){
-                  [self.logger add:[NSString stringWithFormat:@"RECONNECT %@ display %.1fs decode %.1fs data %.1fs",stateName,stale,decodeStale,dataStale]];
-                  if(self.retries>=4){[self disconnect];self.status.text=@"A kapcsolat nem stabil. A hőtérkép megmaradt. Csatlakozás → Hibanapló megosztása.";return;}
-                  self.retries++;
-                  NSInteger next=self.mode;NSString *label=self.connectionMode;
-                  if(self.automaticFallback){
-                      if(self.mode==1){next=5;label=@"UDP + hardver (1000 ms)";}
-                      else if(self.mode==5){next=2;label=@"TCP + hardver";}
-                      else if(self.mode==2){next=1;label=@"UDP + hardver (automatikus)";}
-                  }
-                  [self startConnection:next label:label];
-              }
+              if(self.testing)self.status.text=[NSString stringWithFormat:@"TESZT %ld/%lu • aktív %lds\n%@",(long)self.testIndex+1,(unsigned long)profiles().count,(long)self.activeTicks,detail];
+              else if(!self.recording)self.status.text=[NSString stringWithFormat:@"%@\n%@",self.freshVideo?@"ÉLŐ KÉP":@"Kapcsolódás / kép várása",detail];
+              else if(!self.freshVideo)self.status.text=@"Kép szünetel • eddigi hőtérkép megőrizve.";
+              BOOL fail=(ended&&elapsed>5)||(self.firstFrame<0&&elapsed>=45)||(self.firstFrame>=0&&stale>15);
+              if(self.testing){if(fail||elapsed>=self.testDuration)[self finishProfile:fail?@"megszakadt / nincs kép":@"tesztidő vége" elapsed:elapsed frames:frames bytes:bytes];return;}
+              if(fail){[self.logger add:@"RECONNECT"];if(self.retries>=4){[self disconnect];self.status.text=@"Nem stabil. A hőtérkép megmaradt. Oszd meg a naplót.";return;}self.retries++;[self startProfile:self.profile];}
           }
+
           - (void)toggleScan {
               if(self.recording){[self stopScan];self.status.text=@"Szkennelés leállítva. Nyisd meg az eddigi hőtérképet.";return;}
-              if(!self.freshVideo||![self.player isPlaying]||self.player.videoSize.width<=0){self.status.text=@"Nincs elérhető videó. Először csatlakozz a kamerához.";return;}
+              if(self.testing){self.status.text=@"A kapcsolati teszt alatt nem indítható mérés.";return;}
+              if(!self.freshVideo||(!self.ff&&(![self.player isPlaying]||self.player.videoSize.width<=0))){self.status.text=@"Nincs elérhető videó. Először csatlakozz a kamerához.";return;}
               self.recording=YES;self.generation++;self.scan.configuration=[self config:@"Szkennelés leállítása"];
               self.timer=[NSTimer scheduledTimerWithTimeInterval:1.0 target:self selector:@selector(capture) userInfo:nil repeats:YES];[self capture];
           }
@@ -276,7 +332,8 @@ jobs:
           - (void)resetScan {[self stopScan];self.last=nil;self.mosaic=nil;self.mini.image=nil;self.accepted=0;self.status.text=@"Új mérés indítható.";}
           - (void)capture {
               if(!self.recording||self.busy)return;
-              if(!self.freshVideo||![self.player isPlaying]){self.status.text=@"A kép szünetel. Tartsd a kamerát az utolsó területen; az eddigi mérés megmarad.";return;}
+              if(!self.freshVideo||(!self.ff&&![self.player isPlaying])){self.status.text=@"A kép szünetel. Tartsd a kamerát az utolsó területen; az eddigi mérés megmarad.";return;}
+              if(self.ff){[self append:cropFrame(self.lastFFImage)];return;}
               self.busy=YES;NSString *path=[NSTemporaryDirectory() stringByAppendingPathComponent:[NSString stringWithFormat:@"%@.png",NSUUID.UUID.UUIDString]];
               [self.player saveVideoSnapshotAt:path withWidth:0 andHeight:0];[self poll:path tries:0 generation:self.generation];
           }
@@ -333,18 +390,146 @@ jobs:
           @end
           int main(int argc,char *argv[]){@autoreleasepool{return UIApplicationMain(argc,argv,nil,NSStringFromClass(TSAppDelegate.class));}}
           THERMOSCAN_EOF
+          cat > TSFFmpeg.m <<'FFSOURCE'
+          #import <Foundation/Foundation.h>
+          #import <UIKit/UIKit.h>
+          #include <libavformat/avformat.h>
+          #include <libavcodec/avcodec.h>
+          #include <libavutil/error.h>
+          #include <libavutil/time.h>
+          #include <libswscale/swscale.h>
+          #include <errno.h>
+
+          typedef BOOL (^TSCancel)(void);
+          typedef void (^TSFrame)(UIImage *);
+          typedef void (^TSData)(int);
+          typedef void (^TSMessage)(NSString *);
+          struct TSInterrupt { __unsafe_unretained TSCancel cancel; int64_t deadline; };
+          static int interrupt(void *opaque) {
+              struct TSInterrupt *s=opaque;
+              return s->cancel() || (s->deadline && av_gettime_relative()>s->deadline);
+          }
+          static NSString *err(int e) { char b[AV_ERROR_MAX_STRING_SIZE]; av_strerror(e,b,sizeof(b)); return [NSString stringWithUTF8String:b]; }
+          __attribute__((visibility("default"))) int TSFFRun(NSString *url, BOOL tcp, int delay, TSCancel cancel, TSFrame frame, TSData data, TSMessage log) {
+              AVFormatContext *fmt=avformat_alloc_context(); AVCodecContext *dec=NULL;
+              AVPacket *pkt=NULL; AVFrame *f=NULL; struct SwsContext *sws=NULL; AVDictionary *opts=NULL;
+              int r=AVERROR(ENOMEM), stream=-1; struct TSInterrupt intr={cancel,0};
+              if(!fmt)goto done;
+              fmt->interrupt_callback=(AVIOInterruptCB){interrupt,&intr};
+              fmt->max_delay=delay*1000;
+              av_dict_set(&opts,"rtsp_transport",tcp?"tcp":"udp",0);
+              av_dict_set(&opts,"allowed_media_types","video",0);
+              av_dict_set(&opts,"timeout","10000000",0);
+              if(!tcp && delay==0)av_dict_set(&opts,"reorder_queue_size","0",0);
+              if(delay<=100){fmt->flags|=AVFMT_FLAG_NOBUFFER;fmt->probesize=65536;fmt->max_analyze_duration=500000;}
+              log([NSString stringWithFormat:@"FFmpeg %s • %@ • max_delay %d ms",av_version_info(),tcp?@"TCP":@"UDP",delay]);
+              intr.deadline=av_gettime_relative()+20000000;
+              r=avformat_open_input(&fmt,url.UTF8String,NULL,&opts); if(r<0)goto done;
+              av_dict_free(&opts);
+              // SDP normally describes the H264 stream; avoid waiting for probe packets unless needed.
+              for(unsigned i=0;i<fmt->nb_streams;i++)if(fmt->streams[i]->codecpar->codec_type==AVMEDIA_TYPE_VIDEO){stream=(int)i;break;}
+              if(stream<0){intr.deadline=av_gettime_relative()+10000000;r=avformat_find_stream_info(fmt,NULL);if(r<0)goto done;stream=av_find_best_stream(fmt,AVMEDIA_TYPE_VIDEO,-1,-1,NULL,0);}
+              if(stream<0){r=stream;goto done;}
+              const AVCodec *codec=avcodec_find_decoder(fmt->streams[stream]->codecpar->codec_id);
+              if(!codec){r=AVERROR_DECODER_NOT_FOUND;goto done;}
+              dec=avcodec_alloc_context3(codec); if(!dec){r=AVERROR(ENOMEM);goto done;}
+              r=avcodec_parameters_to_context(dec,fmt->streams[stream]->codecpar);if(r<0)goto done;
+              dec->thread_count=1;if(delay<=100)dec->flags|=AV_CODEC_FLAG_LOW_DELAY;
+              r=avcodec_open2(dec,codec,NULL);if(r<0)goto done;
+              log([NSString stringWithFormat:@"FFmpeg decoder: %s",codec->name]);
+              pkt=av_packet_alloc();f=av_frame_alloc();if(!pkt||!f){r=AVERROR(ENOMEM);goto done;}
+              while(!cancel()) {@autoreleasepool {
+                  intr.deadline=av_gettime_relative()+12000000;
+                  r=av_read_frame(fmt,pkt);if(r==AVERROR(EAGAIN))continue;if(r<0)break;
+                  if(pkt->stream_index!=stream){av_packet_unref(pkt);continue;}
+                  data(pkt->size);
+                  r=avcodec_send_packet(dec,pkt);av_packet_unref(pkt);
+                  if(r<0 && r!=AVERROR(EAGAIN)){log([@"send: " stringByAppendingString:err(r)]);continue;}
+                  while(!cancel() && (r=avcodec_receive_frame(dec,f))>=0) {
+                      int w=f->width,h=f->height;if(w<=0||h<=0||w>4096||h>4096){av_frame_unref(f);continue;}
+                      sws=sws_getCachedContext(sws,w,h,(enum AVPixelFormat)f->format,w,h,AV_PIX_FMT_BGRA,SWS_BILINEAR,NULL,NULL,NULL);
+                      if(!sws){r=AVERROR(ENOMEM);goto done;}
+                      size_t stride=((size_t)w*4+63)&~(size_t)63;
+                      NSMutableData *pixels=[NSMutableData dataWithLength:stride*h+64];
+                      uint8_t *dst[4]={(uint8_t *)pixels.mutableBytes,NULL,NULL,NULL};int ls[4]={(int)stride,0,0,0};
+                      if(sws_scale(sws,(const uint8_t *const *)f->data,f->linesize,0,h,dst,ls)>0){
+                          CGDataProviderRef p=CGDataProviderCreateWithCFData((__bridge CFDataRef)pixels);CGColorSpaceRef cs=CGColorSpaceCreateDeviceRGB();
+                          CGImageRef im=p?CGImageCreate(w,h,8,32,stride,cs,kCGBitmapByteOrder32Little|kCGImageAlphaNoneSkipFirst,p,NULL,false,kCGRenderingIntentDefault):NULL;
+                          if(im){frame([UIImage imageWithCGImage:im scale:1 orientation:UIImageOrientationUp]);CGImageRelease(im);}if(p)CGDataProviderRelease(p);CGColorSpaceRelease(cs);
+                      }av_frame_unref(f);
+                  }
+                  if(r<0 && r!=AVERROR(EAGAIN) && r!=AVERROR_EOF)log([@"decode: " stringByAppendingString:err(r)]);
+              }}
+           done:
+              if(!cancel()&&r<0)log([@"FFmpeg stop: " stringByAppendingString:err(r)]);
+              av_dict_free(&opts);av_packet_free(&pkt);av_frame_free(&f);sws_freeContext(sws);avcodec_free_context(&dec);avformat_close_input(&fmt);
+              return r;
+          }
+          FFSOURCE
+          # Standalone FFmpeg: isolated dynamic framework to avoid symbol collisions with VLC's private FFmpeg.
+          ROOT="$PWD"
+          FFVER=7.1.6
+          curl --fail --location --retry 3 "https://ffmpeg.org/releases/ffmpeg-${FFVER}.tar.xz" -o ffmpeg.tar.xz
+          tar -xf ffmpeg.tar.xz
+          SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
+          PREFIX="$ROOT/ff-install"
+          CLANG="$(xcrun --sdk iphoneos --find clang)"
+          cd "ffmpeg-${FFVER}"
+          ./configure --prefix="$PREFIX" --target-os=darwin --arch=aarch64 --enable-cross-compile \
+            --cc="$CLANG" --sysroot="$SDK" --ar="$(xcrun --find ar)" --ranlib="$(xcrun --find ranlib)" \
+            --extra-cflags='-arch arm64 -miphoneos-version-min=16.0 -fPIC' \
+            --extra-ldflags='-arch arm64 -miphoneos-version-min=16.0' \
+            --enable-static --disable-shared --enable-pic --disable-asm --disable-autodetect \
+            --disable-programs --disable-doc --disable-debug --disable-avdevice --disable-avfilter \
+            --disable-swresample --disable-postproc --disable-everything \
+            --enable-network --enable-avformat --enable-avcodec --enable-avutil --enable-swscale \
+            --enable-demuxer=rtsp,sdp,rtp --enable-protocol=tcp,udp,rtp,http,file \
+            --enable-decoder=h264 --enable-parser=h264
+          make -j"$(sysctl -n hw.logicalcpu)"
+          make install
+          cd "$ROOT"
+          FW="$ROOT/Vendor/TSFFmpeg.framework"
+          mkdir -p "$FW"
+          "$CLANG" -arch arm64 -isysroot "$SDK" -miphoneos-version-min=16.0 -fobjc-arc -fblocks \
+            -dynamiclib -I"$PREFIX/include" TSFFmpeg.m \
+            "$PREFIX/lib/libavformat.a" "$PREFIX/lib/libavcodec.a" "$PREFIX/lib/libswscale.a" "$PREFIX/lib/libavutil.a" \
+            -framework Foundation -framework UIKit -framework CoreGraphics -framework CoreMedia -framework CoreVideo \
+            -framework Security -lz -lbz2 -liconv -lm \
+            -Wl,-install_name,@rpath/TSFFmpeg.framework/TSFFmpeg -Wl,-exported_symbol,_TSFFRun -Wl,-dead_strip \
+            -o "$FW/TSFFmpeg"
+          cat > "$FW/Info.plist" <<'FFPLIST'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0"><dict>
+          <key>CFBundleExecutable</key><string>TSFFmpeg</string>
+          <key>CFBundleIdentifier</key><string>hu.thermoscan.ffmpeg</string>
+          <key>CFBundleName</key><string>TSFFmpeg</string>
+          <key>CFBundlePackageType</key><string>FMWK</string>
+          <key>CFBundleShortVersionString</key><string>7.1.6</string>
+          <key>CFBundleVersion</key><string>1</string>
+          <key>CFBundleSupportedPlatforms</key><array><string>iPhoneOS</string></array>
+          <key>MinimumOSVersion</key><string>16.0</string>
+          </dict></plist>
+          FFPLIST
+          plutil -lint "$FW/Info.plist"
+          otool -L "$FW/TSFFmpeg"
+          nm -gU "$FW/TSFFmpeg" | grep ' _TSFFRun$'
+          cp "ffmpeg-${FFVER}/COPYING.LGPLv2.1" "$FW/FFmpeg-LICENSE.txt"
           if ! command -v xcodegen >/dev/null; then brew install xcodegen; fi
           xcodegen generate
           pod install
           xcodebuild -workspace ThermoScan.xcworkspace -scheme ThermoScan -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath build CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO build
           mkdir -p Payload
           cp -R build/Build/Products/Release-iphoneos/ThermoScan.app Payload/
+          mkdir -p Payload/ThermoScan.app/Frameworks
+          cp -R Vendor/TSFFmpeg.framework Payload/ThermoScan.app/Frameworks/
+          otool -L Payload/ThermoScan.app/ThermoScan | grep TSFFmpeg
+          # Existing unsigned IPA, including the independent framework; SideStore signs on install.
           ditto -c -k --keepParent Payload ThermoScan.ipa
           unzip -t ThermoScan.ipa
       - name: Downloadable IPA
         uses: actions/upload-artifact@v4
         with:
-          name: ThermoScan-0.4-IPA
+          name: ThermoScan-0.5-LAB-IPA
           path: ThermoScan.ipa
           retention-days: 7
-
